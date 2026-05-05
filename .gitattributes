@@ -1,0 +1,12 @@
+# Normalize line endings to LF on all platforms
+* text=auto eol=lf
+
+# Binary files — never touch line endings
+*.onnx binary
+*.pkl binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.svg binary
+*.wasm binary
+*.ico binary
