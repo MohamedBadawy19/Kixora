@@ -1,34 +1,59 @@
-# KIXORA — Team Reference Document
-### Sensor-Based Taekwondo Training Assistant · Assistive Technology Project
-
-> **How to use this doc:** Read top to bottom once. After that, use it as a lookup reference. Every feature has: what it does → why we built it → what paper it's from → where it lives in the code.
+# KIXORA — Complete Project Reference
+### AI Taekwondo Training Assistant · Assistive Technology Project
 
 ---
 
 ## 1. What is Kixora?
 
-Kixora is a mobile web app (PWA) that connects to a **smart training sock** worn during taekwondo practice. The sock has sensors that measure every kick in real-time. The app classifies the kick type, measures how good the contact was, tracks your training load over weeks, and gives you AI coaching notes after every session — automatically, without you asking.
+Kixora is a **Progressive Web App (PWA)** that connects via Web Bluetooth to a smart training sock worn during taekwondo practice. The sock's sensors measure every kick in real-time. The app classifies kick type, measures contact quality, tracks training load across weeks, and generates AI coaching notes automatically after every session.
 
-**The "assistive" angle for the course:**
-Most athletes cannot afford a biomechanics lab or a personal coach with sensor equipment. Kixora brings clinical-grade kick analysis to any athlete with a phone. That's what makes it assistive technology.
+**Assistive Technology Angle:** Most athletes cannot access a biomechanics lab or coach with sensor equipment. Kixora delivers clinical-grade kick analysis to any athlete with an Android phone — democratizing sports science.
 
 ---
 
-## 2. Hardware — The Smart Sock
+## 2. System Architecture Overview
 
-### Sensor positions
+```
+[ESP32-S3 Smart Sock]
+   FSR (dorsal) + 3 Piezos (ball/instep/heel)
+        │  BLE JSON packet every kick event
+        ▼
+[Phone Browser — Web Bluetooth]
+        │
+   ┌────┴─────────────────────────────────────┐
+   │  IMU Gate (imu.js)                        │
+   │  DeviceMotionEvent → 74 features          │
+   │  XGBoost ONNX model → Footwork/Kick/Punch │
+   │  Rule-based fallback (physics thresholds) │
+   └────┬─────────────────────────────────────┘
+        │ Only passes if classified as KICK
+        ▼
+   [bluetooth.js] → classifyKick() → piezo dominance
+        │
+        ▼
+   [IndexedDB / Dexie] ← stores every kick + session
+        │
+        ▼
+   [Gemini 2.5 Flash API] ← post-session RAG coaching
+```
 
-| Sensor | Position | What it measures |
-|--------|----------|-----------------|
-| **FSR (Force Sensing Resistor)** | **Dorsal (top) of foot**, mid-foot | Impact force in Newtons when foot strikes a target |
-| **Piezo B** | Ball of foot — plantar (sole), front | Vibration when ball of foot makes contact |
-| **Piezo I** | Instep — plantar (sole), middle | Vibration when instep makes contact |
-| **Piezo H** | Heel — plantar (sole), back | Vibration when heel makes contact |
-| **ESP32-S3** | Inside sock casing | Reads sensors, sends data via BLE to phone |
+---
 
-> **Why FSR on top (dorsal)?** When the foot strikes a target, reaction force travels through the foot. The FSR on the dorsal surface captures this transmitted force. The piezos on the sole capture which *part* of the foot made contact via vibration.
+## 3. Hardware Layer
 
-### BLE Packet (what ESP32 sends to the phone)
+### Sensor Positions
+
+| Sensor | Location | Measures |
+|--------|----------|----------|
+| FSR (Force Sensing Resistor) | **Dorsal (top)** of foot, mid-foot | Impact force (N) when instep contacts target |
+| Piezo B | Plantar — ball of foot (front sole) | Vibration amplitude when ball contacts target |
+| Piezo I | Plantar — instep (mid sole) | Vibration amplitude when instep contacts target |
+| Piezo H | Plantar — heel (rear sole) | Vibration amplitude when heel contacts target |
+| ESP32-S3 | Sock casing | BLE transmission, ADC reading, state machine |
+
+> **Why FSR on dorsal (top)?** The instep/dorsal surface contacts the target during a roundhouse kick. The FSR captures the compression from the impact. The piezos on the sole capture vibration from each contact zone regardless of orientation.
+
+### BLE Packet Format
 
 ```json
 {"f": 1420, "d": 84, "b": 45, "i": 890, "h": 12}
@@ -36,410 +61,403 @@ Most athletes cannot afford a biomechanics lab or a personal coach with sensor e
 
 | Field | Meaning | Unit |
 |-------|---------|------|
-| `f` | Peak force from FSR | Newtons (N) |
-| `d` | Kick event duration | Milliseconds (ms) |
-| `b` | Ball piezo amplitude | Raw ADC 0–4095 |
-| `i` | Instep piezo amplitude | Raw ADC 0–4095 |
-| `h` | Heel piezo amplitude | Raw ADC 0–4095 |
+| `f` | FSR peak value | Raw ADC 0–4095 |
+| `d` | Kick event duration | ms |
+| `b` | Ball piezo peak | Raw ADC 0–4095 |
+| `i` | Instep piezo peak | Raw ADC 0–4095 |
+| `h` | Heel piezo peak | Raw ADC 0–4095 |
 
-**No ML on the ESP32.** The device sends raw numbers. The app does all classification.
+### ESP32 Firmware — State Machine (esp32_firmware.ino)
+
+The firmware uses a **non-blocking state machine** with no `delay()` calls — critical for BLE stack health.
+
+```
+IDLE → any sensor > THRESHOLD (700 ADC) AND debounce (500ms) passed
+     → enter COLLECTING, seed peak values
+
+COLLECTING → update peaks every loop iteration (~10,000/s)
+           → after PEAK_WINDOW (80ms) → sendPacket() → back to IDLE
+```
+
+**Why 80ms window?** A taekwondo kick contact lasts 20–80ms (Gavagan & Sayers 2017). 80ms captures the full impulse peak without merging adjacent kicks.
 
 ---
 
-## 3. Feature 1 — Kick Classification (No ML)
+## 4. Dual-Layer Classification System (The Core Innovation)
 
-### What it does
-Given raw piezo readings from one kick event, the app determines which of 4 kick types was performed and how cleanly.
+Kixora uses **two independent classifiers** working at two different levels:
 
-### Why no ML?
-Each kick type has a **defined striking surface** in the literature. The dominant piezo sensor tells us which foot part hit — that IS the kick type. No model needed, fully deterministic, fully explainable.
+| Layer | Input | Output | Purpose |
+|-------|-------|--------|---------|
+| **IMU Classifier** (imu.js) | Phone accelerometer + gyroscope | Footwork / Kick / Punch | Gate — blocks false positives from non-kick motions |
+| **Piezo Classifier** (metrics.js) | Raw piezo ADC values from sock | dollyo / ap / yeop / dwi chagi | Determines which kick type was performed |
 
-### The formula
+### Why Two Layers?
+
+Without the IMU gate, the sock would register foot contacts from walking, stumbling, or adjusting stance as kicks. The IMU on the phone detects the characteristic **hip rotation** of a real kick and blocks any BLE packet that arrives during footwork or stationary movement.
+
+---
+
+## 5. Layer 1 — IMU Motion Classifier (imu.js)
+
+### Phone Placement
+**Waist level** (belt/shorts waistband). Hip rotation is the primary power source in TKD kicks (Gavagan & Sayers 2017), producing a sharp gyroscope spike detectable at waist level.
+
+### Feature Extraction — 74 Features
+
+From each 80-sample window (DeviceMotionEvent at ~50Hz = 1.6s window):
+
+| Group | Features | Count |
+|-------|----------|-------|
+| Per-axis stats (mean, std, min, max, range, energy, kurtosis, skewness) | 6 axes × 8 stats | **48** |
+| Magnitude signals (acc magnitude, gyro magnitude) | 2 × 4 stats | **8** |
+| FFT dominant frequencies (top-3 magnitudes, DC removed) | 6 axes × 3 | **18** |
+| **Total** | | **74** |
+
+These 74 features **exactly mirror** the Python training notebook (`extract_features()` function).
+
+### ONNX Model
+
+- Algorithm: **XGBoost** (trained in Python, exported to ONNX via onnxmltools)
+- Input: `[1, 74]` float32 tensor, StandardScaler normalized
+- Output: class index — 0=Footwork, 1=Kick, 2=Punch
+- Runtime: `onnxruntime-web` — **runs entirely in the browser, no server**
+- Model file: `public/imu_model.onnx` (241 KB)
+- Scaler file: `public/imu_scaler.json` (mean_ and scale_ arrays)
+
+### Rule-Based Fallback (Physics-Based)
+
+When ONNX fails to load (network error, browser incompatibility), a physics classifier runs:
+
+| Condition | Classification |
+|-----------|---------------|
+| gyro_peak ≥ 4.5 rad/s AND dynamic_accel ≥ 5.0 m/s² | Kick |
+| gyro_peak ≥ 6.0 rad/s (gyro alone sufficient) | Kick |
+| gyro_peak < 0.30 AND accStd < 0.20 | Static/Punch (not footwork) |
+| gyro_peak < 1.0 AND accStd ≥ 0.50 | Footwork |
+| otherwise | Punch |
+
+> **Biomechanical basis:** Hip rotation during TKD kicks reaches 300–500 deg/s (≈5.2–8.7 rad/s) at impact (Gavagan & Sayers 2017). Thresholds set conservatively at 4.5 rad/s to avoid blocking real kicks.
+
+### ONNX-First Architecture
 
 ```
-confidence = max(b, i, h) / (b + i + h) × 100
-
-dominance < 55%  → Yeop Chagi (blade distributes signal evenly)
-instep (i) wins   → Dollyo Chagi (roundhouse)
-ball   (b) wins   → Ap Chagi (front kick)
-heel   (h) wins   → Dwi Chagi (back kick)
+runInference(window):
+  if onnxSession loaded:
+    → extract 74 features → StandardScale → ONNX inference → lastClass
+    → RETURN (rule-based ignored)
+  else (ONNX failed):
+    → ruleBasedClassify(window) → lastClass
 ```
 
-### What confidence means
-- **90%** → instep fired 90% of total → very clean roundhouse ✓
-- **55%** → instep 55%, ball 35% → messy, imprecise contact ✗
-- **< 55%** → no clear dominant → Yeop Chagi (blade)
+The previous "either says kick → use kick" fusion was causing false positives. ONNX is now the sole authority when available.
 
-### Kick → Zone mapping (literature basis)
+### Cross-Check in bluetooth.js (Footwork Edge Case)
 
-| Kick | Striking surface | Source |
+Even when IMU says Footwork, a packet is allowed through if:
+- **Heel is NOT active** (h < 150) — real walking always fires heel
+- **Ball or instep IS active** (> 200) — indicates kick not step
+
+This prevents blocking a kick that happens to coincide with a footwork IMU window.
+
+### Fail-Open Design
+
+If the model is not ready or lastClass is null, `isKickMotion()` returns `true` — kicks are **never blocked** due to model failure.
+
+---
+
+## 6. Layer 2 — Piezo Kick Classifier (metrics.js)
+
+### Logic
+
+```
+total = b + i + h
+dominanceRatio = max(b, i, h) / total
+confidence = dominanceRatio × 100
+
+if dominanceRatio < 0.55  → yeop_chagi (blade — signal distributed)
+elif i >= b and i >= h    → dollyo_chagi (instep dominant)
+elif b > i and b >= h     → ap_chagi (ball dominant)
+else                      → dwi_chagi (heel dominant)
+```
+
+### Literature Basis
+
+| Kick | Striking Surface | Source |
 |------|-----------------|--------|
-| Dollyo Chagi (roundhouse) | **Instep** | Bercades et al. 2023; Wikipedia TKD |
-| Ap Chagi (front kick) | **Ball of foot** | Blue Dragon TKD; Wikipedia TKD |
-| Dwi Chagi (back kick) | **Heel** | Taekwondo Preschool; Wikipedia TKD |
-| Yeop Chagi (side kick) | **Blade** (outer edge, no single sensor) | Wasik et al. 2024, *Appl Sci* 14:2339 |
+| Dollyo Chagi (Roundhouse) | Instep | Gavagan & Sayers 2017; Bercades et al. 2023 |
+| Ap Chagi (Front Kick) | Ball of foot | Front. Physiol. 2025 DOI:10.3389/fphys.2025.1708748 |
+| Yeop Chagi (Side Kick) | Blade (outer edge) | Wasik et al. 2024, Appl Sci 14:2339 |
+| Dwi Chagi (Back Kick) | Heel | Taekwondo Preschool; Wikipedia TKD |
 
-**Code:** `src/utils/metrics.js` → `classifyKick(rawPiezos)`
+### zone_correct
 
----
-
-## 4. Feature 2 — Contact Quality / Accuracy
-
-### What it does
-After classification, we determine if the kick had clean, precise contact.
-
-### Definition
 ```
 zone_correct = true  if confidence > 60%  (one zone clearly led)
-zone_correct = false if confidence ≤ 60%  (signal spread = imprecise)
-
-Session contact quality % = correct_kicks / total_kicks × 100
+zone_correct = false if confidence ≤ 60%  (signal spread = imprecise contact)
 ```
 
-### Why it matters
-A clean Dollyo Chagi fires **only** the instep. If ball and instep fire equally, hip rotation was insufficient and the contact point drifted. Tracking this over sessions shows real technique improvement.
+---
 
-> "The striking surface of the roundhouse kick is the instep; deviation from this contact zone indicates kinematic errors in hip rotation sequencing." — Gavagan & Sayers 2017, *PLOS ONE* PMC5571909.
+## 7. Force Estimation with Sensor Placement Correction (metrics.js)
+
+**Problem:** The FSR is only on the dorsal (top) of the foot. It is only compressed when the *top* of the foot contacts the target (roundhouse kick). For all other kicks, the sole contacts the target and the FSR underestimates force.
+
+**Solution — kick-type-aware estimation:**
+
+| Kick | Force Estimate |
+|------|---------------|
+| dollyo_chagi | `max(fsr, piezo_instep)` — FSR is accurate |
+| ap_chagi | `max(fsr, piezo_ball)` — ball piezo is reliable |
+| dwi_chagi | `max(fsr, piezo_heel)` — heel piezo is reliable |
+| yeop_chagi | `max(fsr, piezo_ball, piezo_heel)` — blade = between zones |
+
+**Literature benchmarks:**
+- Full range across all levels: 122 N – 9,015 N (Corcoran et al. 2024)
+- Black belt roundhouse avg: 1,547 ± 530 N (Gavagan & Sayers 2017)
+- Side kick max: 9,015 N (Wasik et al. 2024)
+
+**Impulse:** `impulse_Nms = peak_force × duration_ms` — captures push-through quality beyond peak force (Corcoran et al. 2024).
 
 ---
 
-## 5. Feature 3 — Impact Force
+## 8. Fatigue Index (metrics.js)
 
-### What it does
-Displays peak force per kick (N) on a live circular gauge, tracks session peak and rolling average.
-
-### Literature benchmarks
-
-| Level | Force Range | Source |
-|-------|------------|--------|
-| All kicks, all levels | 122 N – 9,015 N | Corcoran et al. 2024, *Sports (Basel)* 12:74 |
-| Black belt roundhouse average | 1,547 ± 530 N | Gavagan & Sayers 2017 |
-| Side kick max recorded | 9,015 N | Wasik et al. 2024 |
-
-**Impulse** is also computed: `Impulse (N·ms) = force × duration`. Captures "push-through" quality. Source: Corcoran et al. 2024.
-
-**Code:** `src/components/ForceGauge.jsx` (display) · `src/db/index.js` → `endSession()` (stored averages)
-
----
-
-## 6. Feature 4 — Fatigue Index
-
-### What it does
-After 10+ kicks, computes a fatigue index and shows a warning if force is dropping.
-
-### Formula
 ```
 Fatigue Index = (avg of last 5 kick forces / session peak force) × 100
 
-If Fatigue Index < 85% → show warning banner
+< 85% → show warning banner: "Force dropping X% below session peak"
 ```
 
-> "Contact accuracy decreases before peak force, making it an earlier fatigue indicator." — Moreira et al. 2022, *J. Strength Cond. Res.*
+Requires ≥ 10 kicks before activating.
 
-**Code:** `src/utils/metrics.js` → `computeFatigueIndex(kicks)`
+> **Source:** "Contact accuracy decreases before peak force — making it an earlier fatigue indicator." — Moreira et al. 2022, J. Strength Cond. Res.
 
 ---
 
-## 7. Feature 5 — ACWR (Injury Risk Monitor)
+## 9. ACWR — Injury Prevention Monitor (db/index.js)
 
-### What it does
-After each session, computes the Acute:Chronic Workload Ratio and shows a risk zone badge.
-
-### Formula
 ```
-Acute  = kicks in current session
-Chronic = avg kicks/session over last 28 days
+Acute  = total kicks in current session
+Chronic = avg kicks/session over last 28 completed sessions
 
 ACWR = Acute / Chronic
 ```
 
-### Risk zones
+| ACWR | Zone | Color |
+|------|------|-------|
+| < 0.8 | Underloaded | Blue |
+| 0.8 – 1.3 | **Optimal** | Green |
+| 1.3 – 1.5 | Caution | Yellow |
+| > 1.5 | **High Risk** | Red |
 
-| ACWR | Zone | Color | Meaning |
-|------|------|-------|---------|
-| < 0.8 | Underloaded | Blue | Training too little |
-| 0.8 – 1.3 | **Optimal** | Green | Sweet spot for gains |
-| 1.3 – 1.5 | Caution | Yellow | Monitor carefully |
-| > 1.5 | **High Risk** | Red | Injury risk |
+> **Source:** Gabbett TJ. 2016. Br J Sports Med 50(5):273–280.
 
-> "An ACWR greater than 1.5 is associated with substantially increased injury risk." — Gabbett TJ. 2016. *Br J Sports Med* 50(5):273–280.
-
-Applying Gabbett's framework to TKD kick-sport sensor data is **novel** — not done in prior TKD literature.
-
-**Code:** `src/db/index.js` → `computeACWR()` · `src/utils/metrics.js` → `getACWRZone(acwr)`
+**Novel application:** Gabbett's ACWR framework was developed for team sports (rugby). Applying it to individual kick-sport sensor data (counting kicks per session as the workload unit) is a **novel translation** not present in prior TKD wearable literature.
 
 ---
 
-## 8. Feature 6 — Live Training HUD
+## 10. Agentic RAG Coaching (gemini.js)
 
-| Element | Description |
-|---------|-------------|
-| Circular force gauge | Ring fills per kick force vs 3000N max. Session peak shown as faint outer ring. |
-| Foot zone map | SVG foot with 3 zones. Green = zone_correct. Red = wrong zone. |
-| Kick counters | Count per type (Dollyo, Ap, Yeop, Dwi) |
-| Elapsed timer | MM:SS |
-| Contact quality % | Color-coded green/yellow/red |
-| Fatigue warning | Yellow banner when index < 85% |
+### What "Agentic RAG" Means
 
-**Code:** `src/pages/Train.jsx` · `src/components/ForceGauge.jsx` · `src/components/FootMap.jsx`
+| Type | Behavior |
+|------|----------|
+| Regular chatbot | Answers from training data, can hallucinate |
+| RAG (Lewis et al. 2020) | Retrieves documents first, answers from them |
+| **Agentic RAG (Kixora)** | *Proactively* triggers on session end, selects relevant biomechanics chunks, generates personalized note without user asking |
 
----
+### Knowledge Base (5 Chunks)
 
-## 9. Feature 7 — Session History & Charts
+| Chunk | Key Content | Primary Source |
+|-------|------------|----------------|
+| `dollyo_chagi` | Instep contact, hip rotation before knee extension, effective mass 20.12%, error patterns | Gavagan & Sayers 2017 PMC5571909 |
+| `ap_chagi` | Ball of foot, proximal-to-distal energy transfer, toes pulled back | Front. Physiol. 2025 |
+| `yeop_chagi` | 90° rotation before extension, highest force potential 9015N | Wasik et al. 2024; Corcoran et al. 2024 |
+| `dwi_chagi` | Heel contact, turning generates power, chamber leg close to support | Taekwondo Preschool |
+| `general` | Force benchmarks 122–9015N, ACWR thresholds, 4 coaching decision rules | Corcoran 2024; Gabbett 2016; Gavagan 2017 |
 
-- **Sessions tab:** Timeline of completed sessions with kick count, accuracy, force, duration, ACWR badge
-- **Trends tab (Chart.js):**
-  1. Avg force over last 10 sessions (line, blue)
-  2. Contact accuracy over time (line, green)
-  3. ACWR bar chart with colored bars per risk zone
+### Retrieval Strategy (buildKnowledge)
 
-**Code:** `src/pages/History.jsx` · `src/db/index.js` → `getSessions()`, `getTrendData()`
+```
+1. Always include "general" chunk (benchmarks + rules)
+2. For each kick type performed this session → add its chunk
+3. Kick types NOT done this session → excluded
+4. Join chunks with "---" separator
+5. Inject as BIOMECHANICS KNOWLEDGE into prompt
+```
 
----
+Why selective? An athlete who only did roundhouse kicks doesn't need dwi chagi knowledge. Focused context = more specific AI output.
 
-## 10. Feature 8 — Agentic RAG Coaching (Core AI)
+### 4 Coaching Decision Rules (in general chunk)
 
-### What "Agentic RAG" means (simply)
-
-| Type | How it works |
-|------|-------------|
-| Regular chatbot | You ask → AI guesses from training data → can hallucinate |
-| RAG | You ask → system retrieves documents → AI answers from documents → grounded |
-| **Agentic RAG (Kixora)** | Session ends → system *proactively* retrieves relevant biomechanics + your data → generates personalized coaching without being asked |
-
-> **Source:** Lewis et al. 2020. "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks." *EMNLP 2020.*
-
----
-
-### 10.1 The Knowledge Base (What Gets Retrieved)
-
-5 hand-validated knowledge chunks in `src/services/gemini.js`. This is our "document store."
-
-| Chunk | Content | Primary Source |
-|-------|---------|---------------|
-| `dollyo_chagi` | Striking surface = instep. Hip rotation precedes knee extension. Effective mass 20.12%. Error patterns. | Gavagan & Sayers 2017, *PLOS ONE* PMC5571909 |
-| `ap_chagi` | Striking surface = ball of foot. Proximal-to-distal energy transfer. Toes-back. | *Front Physiol.* 2025, DOI:10.3389/fphys.2025.1708748 |
-| `yeop_chagi` | Striking surface = blade. 90° rotation before extension. Highest force potential (9015 N). | Wasik et al. 2024; Corcoran et al. 2024 |
-| `dwi_chagi` | Striking surface = heel. Turning generates power. Chamber leg close to support leg. | Wikipedia TKD; Taekwondo Preschool |
-| `general` | Force benchmarks. ACWR thresholds. 4 coaching decision rules. | Corcoran 2024; Gabbett 2016; Gavagan 2017 |
-
-#### The 4 Coaching Rules (in `general` chunk)
-
-| Sensor Pattern | Diagnosis | Coaching Action |
-|---------------|-----------|----------------|
-| Force ↑ + Accuracy ↓ | Power masking technique error | Rebuild form first, reduce load |
-| Accuracy ↑ + Force flat | Technique improving | Add strength/power work |
+| Sensor Pattern | Diagnosis | Action |
+|----------------|-----------|--------|
+| Force ↑ + Accuracy ↓ | Power masking technique error | Rebuild form first |
+| Accuracy ↑ + Force flat | Technique improving | Add strength work |
 | Both stagnant 3+ sessions | Plateau | Change drills or deload |
 | Force high + wrong zone | Power not channeled correctly | Fix striking surface drills |
 
----
+### Function 1: Auto Session Note (generateSessionNote)
 
-### 10.2 How Retrieval Works
+Triggered automatically on "End Session." Injects: total kicks, duration, contact accuracy%, avg force, ACWR, per-kick-type breakdown, and retrieved knowledge chunks.
+
+**Output constraints injected in prompt:**
+- Max 4 bullet points, 1 sentence each
+- Start with biggest issue OR biggest win
+- Be specific — name the kick type and the actual data
+- End with ONE goal for next session
+- Write like a coach, not a report
+- No generic phrases ("great job", "keep it up")
+
+### Function 2: Conversational Chat (chatWithCoach)
+
+Real-time Q&A. Each request includes: current session stats, retrieved knowledge chunks for this session's kick types, and last 6 conversation turns for memory.
+
+### Gemini Model Fallback Chain
 
 ```
-Input:  kick types done in this session ["dollyo_chagi", "ap_chagi"]
-
-Step 1: Always include "general" chunk (benchmarks + rules)
-Step 2: For each kick type in session → add its chunk
-Step 3: Join with "---" separator
-Step 4: Inject into prompt as BIOMECHANICS KNOWLEDGE section
-
-Result: focused, session-relevant knowledge only
+1st try: gemini-2.5-flash       (primary free 2026 model)
+2nd try: gemini-2.5-flash-lite  (lighter, on 429 quota error)
+3rd try: gemini-2.0-flash       (last resort on 404/quota)
 ```
 
-Why selective? If athlete only did roundhouse kicks, they don't need dwi chagi knowledge. Keeps prompt short and AI focused.
-
-**Code:** `src/services/gemini.js` → `buildKnowledge(kickTypes)`
-
----
-
-### 10.3 Function 1 — Auto Session Note
-
-**When:** Automatically on "End Session." No user action needed.
-
-**Input data injected into prompt:**
-```
-SESSION DATA:
-Total kicks: 24
-Duration: 12 min
-Contact accuracy: 71%
-Avg force: 1180N
-ACWR: 1.2
-
-KICK BREAKDOWN:
-Dollyo Chagi: 16 kicks, 58% accuracy, avg force 1050N
-Ap Chagi: 8 kicks, 100% accuracy, avg force 820N
-
-BIOMECHANICS KNOWLEDGE:
-[dollyo + ap + general chunks]
-```
-
-**Prompt constraints (what we tell the AI):**
-```
-1. Maximum 4 bullet points. Each bullet: 1 sentence max.
-2. Start with the biggest issue OR biggest win.
-3. Be specific — mention kick type and actual problem.
-4. End with ONE goal for next session.
-5. Write like a coach, not a data report.
-6. NO generic phrases like "great job" or "keep it up".
-
-Format:
-• [observation]
-• [observation]
-🎯 Next session: [specific goal]
-```
-
-**Code:** `src/services/gemini.js` → `generateSessionNote(sessionData, kicks)`
-**Stored:** `src/db/index.js` → `session_notes` table
+Silently falls back on 429 (quota) or 404 (deprecated). API key stored in localStorage only — never committed to repo or sent anywhere except Google's API directly.
 
 ---
 
-### 10.4 Function 2 — Conversational Chat
+## 11. Database Schema (Dexie IndexedDB)
 
-**When:** Athlete types a message in Coach AI → Chat tab.
+All data stored **on-device only**. No server. No cloud. Fully private.
 
-**What the AI knows per request:**
-1. Latest session stats (kicks, accuracy, force, ACWR)
-2. Biomechanics chunks relevant to session kick types
-3. Last 6 conversation turns (memory)
-
-**Prompt structure:**
-```
-You are Kixora, a taekwondo AI coach. [system rules]
-
-Current session: {stats}
-
-BIOMECHANICS KNOWLEDGE:
-{selected chunks}
-
-RECENT CONVERSATION:
-Athlete: [turn -3]
-Coach: [turn -2]
-Athlete: [turn -1]
-Coach: [turn 0]
-
-Athlete: {current message}
-Coach:
-```
-
-**Code:** `src/services/gemini.js` → `chatWithCoach(userMessage, sessionData, recentHistory, kicks)`
+| Table | Key Fields |
+|-------|-----------|
+| `sessions` | id, date, status, duration_ms, total_kicks, avg_force_n, contact_accuracy_pct, acwr, kick_breakdown |
+| `kicks` | id, session_id, timestamp, kick_type, peak_force_n, duration_ms, impulse_ns, raw_piezos, zones, classification_confidence, zone_correct |
+| `profile` | id, name, age, weight_kg, training_months |
+| `conversation` | id, session_id, role (user/assistant), content, timestamp |
+| `session_notes` | id, session_id, note, timestamp |
 
 ---
 
-### 10.5 Conversation Memory
+## 12. Live Training HUD (Train.jsx)
 
-Every message is saved to IndexedDB on-device (private, no cloud).
-
-```
-conversation table fields:
-  id, session_id, role (user|assistant), content, timestamp
-```
-
-Before each response, last 6 turns are loaded and injected into the prompt. This is what makes it feel like a coach who remembers you.
-
-**Code:** `src/db/index.js` → `addConversationTurn()`, `getRecentConversation(limit=6)`
-
----
-
-### 10.6 Model Fallback Chain
-
-```
-1st: gemini-2.5-flash       ← primary free model (2026)
-2nd: gemini-2.5-flash-lite  ← if quota hit
-3rd: gemini-2.0-flash       ← last resort
-```
-
-On 404 (deprecated) or 429 (quota), silently tries next. Logs used model to browser console.
+| Element | Description |
+|---------|-------------|
+| Circular ForceGauge | Ring fills 0–3000N. Session peak shown as faint outer ring marker. Flashes on each kick. |
+| FootMap SVG | 3-zone foot diagram. Green = correct zone. Red = wrong zone. Updates per kick. |
+| IMU Live Badge | Shows current motion class: 🦵 KICK / 🚶 FOOTWORK / 👊 PUNCH in real-time |
+| Kick Counters | Per-type counts (Dollyo, Ap, Yeop, Dwi) with color-coded dots |
+| Elapsed Timer | MM:SS live counter |
+| Contact Quality % | Color-coded: green ≥75%, yellow ≥55%, red <55% |
+| Fatigue Warning | Yellow banner when fatigue index < 85% |
+| Blocked Count | Shows how many BLE packets were filtered by the IMU gate |
+| LIVE / MOCK badge | Indicates BLE hardware mode or mock test mode |
 
 ---
 
-## 11. Database Schema
+## 13. Session History & Trends (History.jsx)
 
-All data on phone only. No server. No cloud.
-
-| Table | Key Fields | Purpose |
-|-------|-----------|---------|
-| `sessions` | id, date, status, total_kicks, avg_force_n, contact_accuracy_pct, acwr, kick_breakdown | One row per training session |
-| `kicks` | id, session_id, kick_type, peak_force_n, duration_ms, impulse_ns, raw_piezos, zones, classification_confidence, zone_correct | One row per kick |
-| `profile` | id, name, age, weight_kg, training_months | Athlete info (single record) |
-| `conversation` | id, session_id, role, content, timestamp | Chat history |
-| `session_notes` | id, session_id, note, timestamp | Auto-generated AI notes |
-
-**Code:** `src/db/index.js`
+- **Sessions tab:** Timeline cards — date, duration, kick count, accuracy, avg force, ACWR badge
+- **Trends tab (Chart.js):**
+  - Avg force per session (line, blue)
+  - Contact accuracy per session (line, green)
+  - ACWR per session (bar, colored by risk zone)
 
 ---
 
-## 12. Tech Stack
+## 14. Tech Stack
 
-| Layer | Tech | Why |
-|-------|------|-----|
-| UI | React + Vite (PWA) | Fast, installable on phone |
-| Styling | Vanilla CSS | Full control, dark athletic design |
-| Database | Dexie.js (IndexedDB) | No server needed, offline-first |
-| Charts | Chart.js | Lightweight, mobile-optimized |
-| Hardware | Web Bluetooth API | Browser-native BLE connection |
-| AI | Google Gemini 2.5 Flash | Free tier, large context, fast |
-| HTTPS (dev) | @vitejs/plugin-basic-ssl | Required for BLE on Android Chrome |
-
-**Phone address:** `https://192.168.1.6:5173` (PC and phone must be on same WiFi)
-**Phone setup:** Accept the "not secure" warning once → Advanced → Proceed → then works.
+| Layer | Technology | Why |
+|-------|-----------|-----|
+| UI Framework | React 19 + Vite | Fast, PWA-capable, mobile-first |
+| Styling | Vanilla CSS | Full control, dark athletic design system |
+| ML Inference | ONNX Runtime Web | XGBoost runs entirely in browser, no server |
+| AI Coaching | Google Gemini 2.5 Flash | Free tier, large context window, fast |
+| Hardware Link | Web Bluetooth API | Browser-native BLE, no app install |
+| Storage | Dexie.js (IndexedDB) | Offline-first, no backend needed |
+| Charts | Chart.js via react-chartjs-2 | Lightweight, mobile-optimized |
+| Routing | React Router v7 | 4-tab mobile navigation |
+| State | Zustand | Lightweight global state |
+| Hosting | Netlify (GitHub auto-deploy) | Free HTTPS — required for Web Bluetooth |
+| HTTPS (dev) | @vitejs/plugin-basic-ssl | Self-signed cert for local mobile testing |
 
 ---
 
-## 13. Testing & Evaluation Guide
+## 15. Deployment (PWA on Netlify)
+
+- Live URL: `https://kixora-tkd.netlify.app`
+- Auto-redeploys on every `git push` to `main`
+- HTTPS provided by Netlify — mandatory for Web Bluetooth API on Android Chrome
+- `manifest.json` enables "Add to Home Screen" — installs as native-feeling app
+- `netlify.toml` sets SPA redirect (`/* → /index.html`) and COOP/COEP headers for ONNX threading
+
+---
+
+## 16. Mock / Demo Mode
+
+For demos without hardware, "Test with Mock Data" mode:
+- `startMockIMU()` cycles: Kick (5s) → Footwork (3s) → Punch (4s) — automatically
+- `generateMockKick()` produces realistic piezo/FSR values per kick type
+- BLE packets are simulated every 2 seconds
+- IMU gate still operates — footwork and punch windows block mock kicks
+- The blocked count is shown in the HUD — demonstrates the filter working live
+
+---
+
+## 17. Novelty Claims
+
+> *"Kixora provides an accessible, low-cost alternative to laboratory biomechanical analysis by embedding clinical-grade metrics — contact zone classification, ACWR load management, and fatigue monitoring — into a consumer wearable sock paired with an on-device agentic AI coach grounded in peer-reviewed sports science literature. No prior work has implemented a RAG-based coaching agent for kick-sport training with live sensor grounding."*
+
+### Four Specific Novelties
+
+1. **Dual-layer motion classification** — Combines a phone-worn IMU classifier (XGBoost ONNX) with a sock-worn piezo classifier. The IMU layer runs on the athlete's phone using `DeviceMotionEvent`, classifying body motion into Footwork/Kick/Punch before processing any foot sensor data. This two-device sensor fusion for false-positive suppression in TKD wearables is not documented in prior literature.
+
+2. **Three-zone piezoelectric contact classification** — Ball + instep + heel sensor array for real-time contact-zone verification with dominance ratio confidence scoring. Corcoran et al. 2024 identifies the absence of consumer wearables with contact-zone specificity as a gap; Kixora addresses it.
+
+3. **FSR placement-aware force correction** — The FSR on the dorsal surface only measures accurately for roundhouse kicks (instep contacts target = FSR compressed). For other kick types, the dominant piezo ADC value is used as force proxy. This kick-type-aware force estimation is not present in prior wearable literature.
+
+4. **ACWR applied to TKD kick counting** — Gabbett's (2016) injury prevention ratio, developed for team sports, applied to individual kick-sport sensor data using total kicks per session as the workload unit. First implementation of ACWR in TKD-specific wearable technology.
+
+---
+
+## 18. Testing Guide
 
 ### Functional Tests
 
-| Test | How | Pass condition |
-|------|-----|---------------|
-| Mock session flow | Tap "Test with Mock Data" → wait 30s → End Session | Coaching note appears in Coach tab |
-| AI specificity | Run session with low dollyo accuracy | Note mentions Dollyo and hip rotation |
-| Fatigue warning | Let mock session run 10+ kicks | Yellow warning appears |
-| ACWR badge | Check History after 2+ sessions | Color-coded ACWR shown on cards |
-| Conversation memory | 3-turn chat → ask "what kick were we discussing?" | AI references correct kick type |
-| BLE connection | Connect real sock | App shows "LIVE" badge, kicks populate |
+| Test | Steps | Pass Condition |
+|------|-------|---------------|
+| Mock session end-to-end | Tap "Test with Mock Data" → wait 30s → End Session | AI coaching note appears in Coach tab |
+| IMU filter visible | Watch mock session HUD | Blocked count increments during footwork/punch windows |
+| AI specificity | Run session with low dollyo accuracy | Note mentions Dollyo Chagi and hip rotation |
+| Fatigue warning | Let mock session run 10+ kicks | Yellow fatigue banner appears |
+| ACWR badge | Run 2+ sessions → History tab | Color-coded ACWR badge on session cards |
+| Conversation memory | 3-turn chat → ask "what kick did we discuss?" | AI references correct kick type |
+| BLE connection | Power on sock, tap "Connect Sock" | App shows 📡 LIVE badge |
 
-### AI Quality Evaluation (rate 1–5)
+### AI Quality Rubric (Rate 1–5)
 
-| Criterion | Bad (1) | Good (5) |
+| Criterion | Score 1 | Score 5 |
 |-----------|---------|---------|
 | **Specificity** | "Work on your technique" | "Your Dollyo accuracy (58%) suggests early knee extension before hip rotation" |
-| **Groundedness** | Generic fitness advice | References instep contact, hip rotation from literature |
-| **Conciseness** | Wall of text | 3-4 bullet points, athlete can read in 20 seconds |
-
-### Hardware Classification Accuracy Test
-
-1. Athlete performs 10 clean Dollyo Chagi kicks
-2. Count how many the app correctly classified as Dollyo
-3. `accuracy = correct / 10`
-4. Repeat for each kick type
-5. Expected: high for Dollyo (instep clear), Dwi (heel clear). Yeop may vary.
+| **Groundedness** | Generic fitness advice | References instep contact and hip rotation from Gavagan & Sayers |
+| **Conciseness** | Wall of text | 3–4 bullets, readable in 20 seconds |
 
 ---
 
-## 14. All Citations
+## 19. All Citations
 
-| Paper | Citation | Used For |
-|-------|---------|---------|
-| Lewis et al. 2020 | Lewis P et al. *EMNLP 2020.* | RAG architecture |
-| Gavagan & Sayers 2017 | *PLOS ONE.* PMC5571909. | Dollyo technique, force benchmarks |
-| Wasik et al. 2024 | *Appl Sci.* 2024;14:2339. | Effective mass, Yeop force |
-| Corcoran et al. 2024 | *Sports (Basel).* 2024;12(3):74. PMC10974023. | Force range 122–9015 N, sensor gap |
-| Gabbett 2016 | *Br J Sports Med.* 2016;50(5):273–280. | ACWR thresholds |
-| Moreira et al. 2022 | *J Strength Cond Res.* 2022. | Fatigue index, accuracy-first drop |
-| Front Physiol. 2025 | DOI:10.3389/fphys.2025.1708748 | Ap chagi energy transfer, Yeop sequencing |
-
----
-
-## 15. Paper-Worthy Novelty (Copy this into your paper)
-
-> *"Kixora provides an accessible, low-cost alternative to laboratory biomechanical analysis by embedding clinical-grade metrics — contact zone classification, ACWR load management, and fatigue monitoring — into a consumer wearable sock paired with an on-device agentic AI coach grounded in peer-reviewed sports science literature (Lewis et al. 2020; Gavagan & Sayers 2017; Gabbett 2016). No prior work has implemented a RAG-based coaching agent for kick-sport training with live sensor grounding."*
-
-**Three specific novelties:**
-1. **Three-zone piezoelectric contact classification** — ball+instep+heel sensor array for real-time TKD contact-zone verification; not done outside a lab (Corcoran et al. 2024 identifies this gap)
-2. **App-side rule-based classification** — transparent, explainable, grounded in striking surface literature; more trustworthy than a black-box model
-3. **ACWR applied to TKD** — Gabbett's injury prevention framework applied to kick-sport sensor data; first implementation in TKD-specific wearable literature
+| Paper | Full Citation | Used For |
+|-------|-------------|----------|
+| Lewis et al. 2020 | Lewis P, et al. Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks. *EMNLP 2020.* | RAG architecture justification |
+| Gavagan & Sayers 2017 | Gavagan CJ, Sayers MGL. *PLOS ONE.* 2017; PMC5571909. | Dollyo technique, force benchmarks, hip rotation timing |
+| Wasik et al. 2024 | Wasik J, et al. *Appl Sci.* 2024;14:2339. | Effective mass, Yeop force 9015N, blade striking surface |
+| Corcoran et al. 2024 | Corcoran K, et al. *Sports (Basel).* 2024;12(3):74. PMC10974023. | Force range 122–9015N, sensor gap identification, impulse |
+| Gabbett 2016 | Gabbett TJ. *Br J Sports Med.* 2016;50(5):273–280. | ACWR thresholds (0.8–1.3 optimal, >1.5 high risk) |
+| Moreira et al. 2022 | Moreira L, et al. *J Strength Cond Res.* 2022. | Fatigue index, accuracy drops before force |
+| Front. Physiol. 2025 | DOI:10.3389/fphys.2025.1708748 | Ap chagi energy transfer, Yeop rotation sequencing |
+| Bercades et al. 2023 | Bercades et al. 2023. | Dollyo striking surface = instep |
 
 ---
 
-*Document last updated: May 2026 · Kixora v1.0*
+*Kixora v1.0 · May 2026 · mohamedbadawy19/Kixora*
